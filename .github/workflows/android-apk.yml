@@ -1,0 +1,108 @@
+name: Build Android APK (FITOOD)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Tipo de artefato Android'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Auditoria de dependências de runtime
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Qualidade (lint, typecheck, testes e build web)
+        run: |
+          npm run lint
+          npm run typecheck
+          npm run test
+          npm run build
+
+      - name: Configurar Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Sincronizar Capacitor Android
+        run: npx cap sync android
+
+      - name: Gerar APK Debug
+        if: ${{ inputs.build_type != 'release' }}
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Publicar APK Debug como artefato
+        if: ${{ inputs.build_type != 'release' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fitood-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+
+      - name: Decodificar keystore e gerar Release (APK + AAB)
+        if: ${{ inputs.build_type == 'release' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          NUTRIVISION_KEYSTORE_PASSWORD: ${{ secrets.NUTRIVISION_KEYSTORE_PASSWORD }}
+          NUTRIVISION_KEY_ALIAS: ${{ secrets.NUTRIVISION_KEY_ALIAS }}
+          NUTRIVISION_KEY_PASSWORD: ${{ secrets.NUTRIVISION_KEY_PASSWORD }}
+        working-directory: android
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Erro: secret ANDROID_KEYSTORE_BASE64 não configurado."
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release.keystore
+          export NUTRIVISION_KEYSTORE_PATH="$PWD/app/release.keystore"
+          chmod +x gradlew
+          ./gradlew assembleRelease bundleRelease --no-daemon
+
+      - name: Remover keystore temporário do runner
+        if: ${{ always() && inputs.build_type == 'release' }}
+        working-directory: android
+        run: rm -f app/release.keystore
+
+      - name: Publicar Release APK/AAB como artefato
+        if: ${{ inputs.build_type == 'release' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fitood-release-artifacts
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/bundle/release/*.aab
+          retention-days: 14
